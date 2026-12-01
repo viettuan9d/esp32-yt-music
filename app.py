@@ -1,20 +1,45 @@
 import os
+import uuid
 import subprocess
-from urllib.parse import quote, unquote
+from collections import OrderedDict
 from flask import Flask, request, jsonify, Response
 import yt_dlp
 
 app = Flask(__name__)
 
+# Cache recent stream URLs in memory (avoids calling yt-dlp twice)
+STREAM_CACHE = OrderedDict()
+MAX_CACHE = 50
+
+
+def cache_put(stream_url: str, headers: dict):
+    key = uuid.uuid4().hex[:12]
+    STREAM_CACHE[key] = {"url": stream_url, "headers": headers or {}}
+    while len(STREAM_CACHE) > MAX_CACHE:
+        STREAM_CACHE.popitem(last=False)
+    return key
+
+
+def pick_best_audio_url(entry: dict):
+    if entry.get("url") and not str(entry.get("url")).startswith("https://api.soundcloud.com"):
+        return entry["url"], entry.get("http_headers") or {}
+    formats = entry.get("formats") or []
+    # Prefer direct mp3 / http audio over m3u8/hls when available, else any audio
+    http_audio = [f for f in formats if f.get("url") and f.get("protocol") in ("http", "https")]
+    chosen = http_audio[-1] if http_audio else (formats[-1] if formats else None)
+    if chosen:
+        return chosen["url"], chosen.get("http_headers") or entry.get("http_headers") or {}
+    return None, {}
+
 
 def search_track(query: str):
-    # 1. SoundCloud first: reliable on cloud datacenter IPs, huge VN + global catalog
     for prefix in ("scsearch1:", "ytsearch1:"):
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "extract_flat": True,
+            "format": "bestaudio/best",
             "skip_download": True,
+            "noplaylist": True,
             "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}},
         }
         try:
@@ -24,32 +49,19 @@ def search_track(query: str):
                 if not entries:
                     continue
                 entry = entries[0]
-                webpage_url = entry.get("url") or entry.get("webpage_url")
-                if prefix == "ytsearch1:" and webpage_url and not webpage_url.startswith("http"):
-                    webpage_url = f"https://www.youtube.com/watch?v={webpage_url}"
-                if webpage_url:
-                    return {
-                        "url": webpage_url,
-                        "title": entry.get("title") or query,
-                        "artist": entry.get("uploader") or entry.get("channel") or "",
-                        "duration": int(entry.get("duration") or 0),
-                    }
+                stream_url, headers = pick_best_audio_url(entry)
+                if not stream_url:
+                    continue
+                key = cache_put(stream_url, headers)
+                return {
+                    "key": key,
+                    "title": entry.get("title") or query,
+                    "artist": entry.get("uploader") or entry.get("channel") or "",
+                    "duration": int(entry.get("duration") or 0),
+                }
         except Exception:
             continue
     return None
-
-
-def get_audio_stream_url(track_url: str):
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "format": "bestaudio/best",
-        "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded"]}},
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(track_url, download=False)
-        return info.get("url")
 
 
 @app.route("/stream_pcm")
@@ -67,7 +79,7 @@ def stream_pcm():
         return jsonify({
             "title": res["title"],
             "artist": res["artist"],
-            "audio_url": f"/play?u={quote(res['url'], safe='')}",
+            "audio_url": f"/play?k={res['key']}",
             "lyric_url": "",
             "duration": res["duration"],
         })
@@ -77,19 +89,12 @@ def stream_pcm():
 
 @app.route("/play")
 def play():
-    raw_u = (request.args.get("u") or "").strip()
-    video_id = (request.args.get("id") or "").strip()
-    track_url = unquote(raw_u) if raw_u else (f"https://www.youtube.com/watch?v={video_id}" if video_id else "")
-    if not track_url:
-        return "missing track url", 400
+    key = (request.args.get("k") or "").strip()
+    item = STREAM_CACHE.get(key)
+    if not item:
+        return "track expired or missing key", 404
 
-    try:
-        audio_url = get_audio_stream_url(track_url)
-        if not audio_url:
-            return "no audio stream", 404
-    except Exception as e:
-        return str(e), 500
-
+    audio_url = item["url"]
     cmd = [
         "ffmpeg",
         "-reconnect", "1",
@@ -123,7 +128,7 @@ def play():
 
 @app.route("/")
 def health():
-    return jsonify({"status": "ok", "service": "esp32-music-proxy-v2"})
+    return jsonify({"status": "ok", "service": "esp32-music-proxy-v3"})
 
 
 if __name__ == "__main__":
